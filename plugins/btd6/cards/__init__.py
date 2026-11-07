@@ -147,7 +147,8 @@ CARD_DPI = 120                # 渲染分辨率：小机器上 144 → 120 明�
 # 首屏秒回；其余实时内容（排行榜/每日/总览）仍使用普通缓存，避免旧数据占用空间。
 # 匹配按 "_" 前第一段做前缀归类：btd6rule_standard/btd6rule_elite（Boss 双榜规则卡）
 # 归入 btd6rule；rush 数据同样持续数天且不含倒计时，一并持久化
-PERSISTENT_CARD_PREFIXES = {"btd6rule", "btd6ody", "btd6help", "btd6rush"}
+# btd6cx_*（查询菜单波次长图）：数据为游戏版本静态快照，进持久池防 64MB 普通池按 mtime 驱逐
+PERSISTENT_CARD_PREFIXES = {"btd6rule", "btd6ody", "btd6help", "btd6rush", "btd6cx"}
 PERSISTENT_CARD_FILES = 128
 PERSISTENT_CARD_BYTES = 256_000_000
 

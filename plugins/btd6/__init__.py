@@ -30,6 +30,7 @@ from . import (  # noqa: F401  # 子模块对象挂到包命名空间（btd6.nka
     instagen,
     nkapi,
     push,  # 导入即注册 apscheduler 定时任务与启动预热钩子（必须保留）
+    query,  # 查询菜单 .cx（导入即注册 matcher 与启动预热）
     rushgen,
     textfmt,
     util,
