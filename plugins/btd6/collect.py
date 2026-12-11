@@ -189,9 +189,11 @@ async def collect_rules(kind: str, variant: str) -> dict:
         return {"empty": "争夺领土暂无通用规则数据，请使用 .活动 或 .排行 领土 查询"}
     else:
         return {"empty": "暂不支持该活动类型的规则查询"}
-    map_img = await _safe(assets._asset_data_url(meta.get("mapURL")), "map_img") if meta.get("mapURL") else ""
+    # CDN 按钮图优先；新图 open-data 素材常滞后（如 ScrapyardDerby 的 mapURL 404），
+    # 统一走 _challenge_map_img 回退本地 MapSelect{map}Button.webp
+    map_img = await _challenge_map_img(meta, "map_img")
     return {
-        "prefix": prefix, "meta": meta, "map_img": map_img or "",
+        "prefix": prefix, "meta": meta, "map_img": map_img,
         "side_img": side_img or "", "scoring_raw": scoring_raw,
         "scoring_cn": scoring_cn, "ev": ev,
         "stale_note": nkapi._stale_warn(*stale_urls),
