@@ -10,7 +10,7 @@ from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, Message
 from nonebot.matcher import Matcher
 from nonebot.params import CommandArg
 
-from common import RELAY_BOT_QQ, RELAY_GROUP_ID, at_prefix, is_owner, parse_tag, save_json_state
+from common import RELAY_BOT_QQ, RELAY_GROUP_ID, at_prefix, is_owner, load_json_state, parse_tag, save_json_state
 
 try:
     from nonebot_plugin_apscheduler import scheduler
@@ -18,6 +18,8 @@ except ImportError:  # 测试 stub 环境缺依赖时跳过定时任务
     scheduler = None
 
 BIND_FILE = os.path.join(os.path.dirname(__file__), "bindings.json")
+# 上一查询者记录（持久化，重启不丢）：上游会把上一次查询的图缓存 24h，下一次查询直接发图即上一人的图
+PREV_FILE = os.path.join(os.path.dirname(__file__), "prev_requester.json")
 _LOCK = threading.RLock()
 
 # ---- 任务中继模式：本机不再直调 overstats API ----
@@ -46,6 +48,9 @@ DRAWING_CLAIM_DELAY = 300  # 通知到达后延迟领取秒数（约 5 分钟）
 DRAWING_CLAIM_TIMEOUT = 180  # 发出领取 @ 后等待图片的上限
 MAX_FROZEN_TASKS = 10  # 冻结任务上限，超出时放弃最旧的并提示用户
 LATE_MESSAGE_WINDOW = 45.0  # 超时/领取覆盖/重置后的迟到消息隔离窗（秒）
+FIRST_REQUEST_TTL = 24 * 3600  # 首请求者补发窗口：对方图片缓存 24 小时
+PREV_REQUESTER_TTL = 24 * 3600  # 上一查询者补发窗口：对方图片缓存 24 小时
+RELAY_DISPATCH_INTERVAL = 5.0  # 全局派发间隔：任意两次发到中继群的指令至少隔 5 秒
 
 matchrep_cmd = on_command("战报", aliases={"战绩图", "report"}, priority=5, block=True)
 rankhist_cmd = on_command("段位", aliases={"段位历史", "rank"}, priority=5, block=True)
@@ -110,15 +115,17 @@ def _get_bound(uid: str) -> str:
 _task_seq = 0
 _task_queue: list = []  # 等待派发的任务 FIFO
 _task_current = None  # 正在对方机器人处执行的任务
-_frozen_tasks: list = []  # 绘制超时待领取的任务（FIFO，含 claim_at）
+_frozen_tasks: list = []  # 绘制超时的首请求者任务（FIFO，含 claim_at；inf=不再主动领取，等缓存补发）
 _claiming_task = None  # 已发出领取 @、正在等图片的任务
 _claim_sent_at = 0.0
 # 派发互斥：并发 _dispatch_next 只允许一次真正发送（先占槽再 await）
 _dispatch_lock: asyncio.Lock | None = None
 # 迟到消息隔离窗：超时/领取覆盖/重置后，窗口内 RELAY_BOT 的非领取消息直接丢弃
 _discarded_until = 0.0
-# 强引用 flush 任务，防止被 GC 掉导致宽限收尾丢失
+# 强引用 flush/延迟派发任务，防止被 GC 掉导致宽限收尾丢失
 _flush_tasks: set = set()
+_last_dispatch_at = 0.0  # 最近一次发到中继群的指令时间（查询派发与领取 @ 都记）
+_dispatch_timer = None  # 全局间隔的延迟派发定时器（asyncio.TimerHandle，单例去重）
 
 
 def _get_dispatch_lock() -> asyncio.Lock:
@@ -152,6 +159,23 @@ def _spawn_flush_wait(task_seq: int) -> None:
     t.add_done_callback(_flush_tasks.discard)
 
 
+def _schedule_dispatch(delay: float) -> None:
+    """全局派发间隔未到时，延迟 delay 秒后再试一次（单定时器，重复调用去重）。"""
+    global _dispatch_timer
+    if _dispatch_timer is not None and not _dispatch_timer.cancelled():
+        return
+    loop = asyncio.get_running_loop()
+
+    def _fire():
+        global _dispatch_timer
+        _dispatch_timer = None
+        t = asyncio.create_task(_dispatch_next())
+        _flush_tasks.add(t)
+        t.add_done_callback(_flush_tasks.discard)
+
+    _dispatch_timer = loop.call_later(max(0.05, delay), _fire)
+
+
 def _task_kind_label(kind: str) -> str:
     return {"matchrep": "战报", "rankhist": "段位", "strength": "强度", "summary": "总结"}.get(kind, kind)
 
@@ -163,7 +187,7 @@ async def _dispatch_next() -> None:
     用 asyncio.Lock 串行化临界区：先写入 _task_current 再 await 发送，
     防止两个并发 _dispatch_next 同时弹出任务双发。
     """
-    global _task_current
+    global _task_current, _last_dispatch_at
     async with _get_dispatch_lock():
         if _claiming_task is not None:
             return
@@ -171,6 +195,11 @@ async def _dispatch_next() -> None:
         if _in_discard_window():
             return
         if _task_current is not None or not _task_queue:
+            return
+        # 全局派发间隔：两次指令之间至少隔 RELAY_DISPATCH_INTERVAL 秒，保护对方机器人
+        since = time.monotonic() - _last_dispatch_at
+        if _last_dispatch_at and since < RELAY_DISPATCH_INTERVAL:
+            _schedule_dispatch(RELAY_DISPATCH_INTERVAL - since)
             return
         task = _task_queue.pop(0)
         task["t0"] = time.monotonic()
@@ -202,6 +231,7 @@ async def _dispatch_next() -> None:
             fails = _dispatch_fails.get(task["seq"], 0) + 1
             if fails >= _DISPATCH_MAX_FAILS:
                 _dispatch_fails.pop(task["seq"], None)
+                _settle_future(task)  # 插件任务的 future 必须结算，否则调用方永久悬挂
                 logger.error("owstats 任务 #%s 连续 %d 次派发失败，已放弃（可重新查询）",
                              task["seq"], fails)
                 if str(task.get("group_id")) != str(RELAY_GROUP_ID):
@@ -233,6 +263,11 @@ async def _dispatch_next() -> None:
                 pass
             return
         _dispatch_fails.pop(task["seq"], None)
+        _last_dispatch_at = time.monotonic()
+        # 用户任务：快照"上一个查询者"供缓存图归属，并把本次查询者记为新的"上一个"。
+        # 重派发（已有 prev_requester 快照）不重复轮换，保留原始上一查询者。
+        if task.get("user_id") and "prev_requester" not in task:
+            task["prev_requester"] = await _rotate_prev_requester(task)
         logger.info(f"owstats 已派发任务 #{task['seq']}（{task['kind']} {task['tag']}）")
 
 
@@ -286,13 +321,15 @@ relay_listener = on_message(priority=4, block=False)
 
 
 # 对方机器人一条查询的回复形态（状态机）：
-#   1) 首条即图片           → 本任务单图结果，直接转发
+#   1) 首条即图片           → 未见过进度提示时，是上游缓存的上一查询者图片（缓存 24h，下一次查询
+#                             任意 ID 都直接贴图）：有冻结首请求者判给冻结者，否则判给持久化的上一
+#                             查询者，本次查询重派发；无上一查询者或已见进度则属本任务单图结果
 #   2) 文本 + 图片          → 正常两段归集
 #   3) 无对局终态文案       → 立刻转发收尾（如「你在过去的 24 小时内没有对局记录。」）
 #   4) 绘制超时通知         → 冻结本任务，先处理后面的查询
-#   5) 进度提示             → 忽略
+#   5) 进度提示             → 忽略并标记 saw_progress（此后首条图是本任务的新绘制，不是缓存图）
 #   6) 其他第二条非图文本   → 按报错中断
-# 首条图片一律归属当前在途任务；任务超时后的迟到消息由 discard window 拦截，
+# 任务超时后的迟到消息由 discard window 拦截，
 # 不再用「上一任务缺图」标记去丢弃本任务的合法结果。
 SECOND_MSG_WAIT = 30  # 收到第一条文本后等待第二条的宽限秒数
 
@@ -361,6 +398,65 @@ def _settle_future(task: dict | None) -> None:
         fut.set_result((None, False))
 
 
+def _drop_frozen_superseded(task: dict, segs: list, has_image: bool) -> None:
+    """首请求者本人重查同一目标并已拿到结果：撤销其冻结记录，避免日后再补发重复图。"""
+    for ft in list(_frozen_tasks):
+        if (task.get("user_id")
+                and str(ft.get("user_id")) == str(task.get("user_id"))
+                and ft.get("tag") == task.get("tag")
+                and ft.get("kind") == task.get("kind")):
+            _frozen_tasks.remove(ft)
+            fut = ft.get("future")
+            if fut is not None and not fut.done():
+                fut.set_result((list(segs), has_image))
+            logger.info(f"owstats 冻结任务 #{ft.get('seq')} 已被本人新查询 #{task.get('seq')} 的结果取代")
+
+
+async def _rotate_prev_requester(task: dict) -> dict | None:
+    """快照上一个查询者（超 24h 视为 None）并把本次查询者持久化为新的"上一个"。
+
+    上游会把上次查询的图缓存 24h：本次查询若直接收到图（无进度），那张图属于上一个查询者。
+    记录落盘，重启后仍在缓存期内即可正确补发。仅用户任务参与（插件任务 user_id 为空）。
+    """
+    def _rmw() -> dict | None:
+        with _LOCK:
+            data = load_json_state(PREV_FILE, _LOCK)
+            old = data.get("requester")
+            if not isinstance(old, dict) or time.time() - (old.get("ts") or 0) > PREV_REQUESTER_TTL:
+                old = None
+            data["requester"] = {
+                "user_id": str(task.get("user_id")),
+                "group_id": task.get("group_id"),
+                "tag": task.get("tag"),
+                "kind": task.get("kind"),
+                "ts": time.time(),
+            }
+            save_json_state(PREV_FILE, data, _LOCK)
+            return old
+    return await asyncio.to_thread(_rmw)
+
+
+async def _deliver_prev_cache_image(bot: Bot, task: dict, image_segs: list) -> bool:
+    """本次查询直接收到图（无进度/文本）= 上游缓存的上一查询者图片：补发给他，本次查询重派发。"""
+    prev = task.get("prev_requester")
+    if not isinstance(prev, dict) or not str(prev.get("user_id") or "").isdigit():
+        return False
+    # 上一个查询者就是本次查询者本人：图归本人，按普通单图结果处理即可
+    if (str(prev.get("user_id")) == str(task.get("user_id"))
+            and str(prev.get("group_id")) == str(task.get("group_id"))):
+        return False
+    body = Message(list(image_segs)) + MessageSegment.text(
+        f"\n你之前查询的 {prev.get('tag') or ''} 图片已绘制完成（缓存补发）～")
+    await _send_to_requester(bot, prev, body)
+    logger.info(f"owstats 任务 #{task.get('seq')} 直接发图判给上一查询者 {prev.get('user_id')}，本次查询重派发")
+    # 缓存已交付：清掉本任务 prev 快照，重派发后不再重复判给同一人
+    task.pop("prev_requester", None)
+    _requeue_current_overwrite()
+    _close_discard_window()
+    await _dispatch_next()
+    return True
+
+
 def _requeue_current_overwrite() -> dict | None:
     """领取图片挤占了在途查询：把当前任务原样放回队首，待会儿重发。"""
     global _task_current
@@ -370,9 +466,10 @@ def _requeue_current_overwrite() -> dict | None:
     _task_current = None
     task["t0"] = 0.0
     task.pop("first_segs", None)
+    task.pop("saw_progress", None)
     task.pop("task_msg_id", None)
     _task_queue.insert(0, task)
-    logger.warning(f"owstats 任务 #{task.get('seq')} 查询指令被领取覆盖，重新入队")
+    logger.warning(f"owstats 任务 #{task.get('seq')} 查询指令被领取/缓存图覆盖，重新入队")
     return task
 
 
@@ -411,7 +508,7 @@ async def _freeze_task_for_drawing(bot: Bot, task: dict, notice_segs: list | Non
         body = (
             "对方查询机器人已在绘制，但预计会超过 QQ 5 分钟回复时限。\n"
             f"图片缓存 24 小时，约 {DRAWING_CLAIM_DELAY // 60} 分钟后我会自动 @ 对方领取并转发给你；\n"
-            "期间可先查询其他内容，请勿重复提交同一查询～"
+            "24 小时内任何查询命中对方缓存图时，也会自动补发给你～"
         )
         if notice_segs:
             body = Message(notice_segs) + "\n———\n" + body
@@ -424,11 +521,18 @@ async def _send_claim_at(bot: Bot | None = None) -> bool:
 
     领取 @ 会覆盖对方处的在途查询：先把在途任务放回队首，等图片到达后再重发。
     """
-    global _claiming_task, _claim_sent_at
+    global _claiming_task, _claim_sent_at, _last_dispatch_at
     if _claiming_task is not None or not _frozen_tasks:
         return False
+    # 裸 @ 拿回的是最早冻结者（队头）的缓存图，领取必须针对队头：
+    # 队头 claim_at=inf（被动等补发）或尚未到期时不领取，更不能跳过队头去领后面的任务
+    # （否则会把队头的缓存图误发给被领取的后继任务）。
     task = _frozen_tasks[0]
-    if time.monotonic() < (task.get("claim_at") or 0.0):
+    now = time.monotonic()
+    if now < (task.get("claim_at") or 0.0):
+        return False
+    # 全局派发间隔：领取 @ 也是发到中继群的指令，须与上次指令隔 RELAY_DISPATCH_INTERVAL 秒
+    if _last_dispatch_at and now - _last_dispatch_at < RELAY_DISPATCH_INTERVAL:
         return False
     if bot is None:
         try:
@@ -453,11 +557,12 @@ async def _send_claim_at(bot: Bot | None = None) -> bool:
     except Exception:
         logger.warning("owstats 发送领取 @ 失败", exc_info=True)
         return False
-    if not _frozen_tasks:
-        # await 发送期间列表可能被 .ow重置 清空：领取无从谈起
+    if _pop_frozen(task) is None:
+        # await 发送期间任务可能被 .ow重置 清掉：领取无从谈起
         return False
-    _claiming_task = _frozen_tasks.pop(0)
+    _claiming_task = task
     _claim_sent_at = time.monotonic()
+    _last_dispatch_at = time.monotonic()
     # 领取期间在途旧回复不得冒充领取图/首条：开隔离窗（仅放行 claiming 的图片）
     _open_discard_window()
     logger.info(f"owstats 已为冻结任务 #{_claiming_task.get('seq')} 发送领取 @")
@@ -466,7 +571,7 @@ async def _send_claim_at(bot: Bot | None = None) -> bool:
 
 async def _deliver_frozen_image(bot: Bot, image_segs: list) -> bool:
     """首条即图片 / 领取回复：交给冻结任务的原用户；若仍压着在途查询则重发。"""
-    global _claiming_task, _claim_sent_at
+    global _claiming_task, _claim_sent_at, _task_current
     task = _claiming_task
     if task is None and _frozen_tasks:
         task = _frozen_tasks.pop(0)
@@ -482,12 +587,29 @@ async def _deliver_frozen_image(bot: Bot, image_segs: list) -> bool:
     if fut is not None and not fut.done():
         fut.set_result((list(image_segs), True))
     elif str(task.get("group_id")) != str(RELAY_GROUP_ID):
-        body = Message(list(image_segs)) + MessageSegment.text(f"\n绘制完成，用时 {elapsed:.1f}s")
+        if task.get("claim_at") == float("inf"):
+            caption = f"\n你之前查询的 {task.get('tag')} 图片已绘制完成（缓存补发）～"
+        else:
+            caption = f"\n绘制完成，用时 {elapsed:.1f}s"
+        body = Message(list(image_segs)) + MessageSegment.text(caption)
         await _send_to_requester(bot, task, body)
     else:
         logger.info("owstats 冻结领取结果已在中继群内可见，跳过转回")
-    # 未走领取通道时（对方主动把缓存图贴在新查询 @ 后），在途查询会被覆盖，补一次重发
-    _requeue_current_overwrite()
+    # 缓存图贴在新查询后会把新查询顶掉：一般放回队首重发；
+    # 但首请求者本人重查同一目标时，这张图就是本次查询的答案，不再重发
+    cur = _task_current
+    if (cur is not None and task.get("user_id")
+            and str(cur.get("user_id")) == str(task.get("user_id"))
+            and cur.get("tag") == task.get("tag")
+            and cur.get("kind") == task.get("kind")
+            and str(cur.get("group_id")) == str(task.get("group_id"))):
+        _task_current = None
+        cur_fut = cur.get("future")
+        if cur_fut is not None and not cur_fut.done():
+            cur_fut.set_result((list(image_segs), True))
+        logger.info(f"owstats 任务 #{cur.get('seq')} 与首请求者任务 #{task.get('seq')} 同一请求，缓存图直接作答")
+    else:
+        _requeue_current_overwrite()
     logger.info(f"owstats 冻结任务 #{task.get('seq')} 领取图片已转发")
     # 领取结果已交付：关掉隔离窗，让重发/下一任务能正常归集
     _close_discard_window()
@@ -496,7 +618,7 @@ async def _deliver_frozen_image(bot: Bot, image_segs: list) -> bool:
 
 
 async def _fail_claim_or_stale() -> None:
-    """领取超时或领取结果异常：通知原用户失败，并继续队列。"""
+    """领取超时或领取结果异常：保留首请求者记录等缓存补发，通知原用户，并继续队列。"""
     global _claiming_task, _claim_sent_at
     task = _claiming_task
     if task is None:
@@ -505,18 +627,26 @@ async def _fail_claim_or_stale() -> None:
     _claim_sent_at = 0.0
     _pop_frozen(task)
     fut = task.get("future")
-    if fut is not None and not fut.done():
-        fut.set_result((None, False))
+    if fut is not None:
+        # 插件调用方拿不到图就结算失败；无 user_id 可补发，记录不再保留
+        if not fut.done():
+            fut.set_result((None, False))
     elif str(task.get("group_id")) != str(RELAY_GROUP_ID):
+        # 不再主动重试领取，但保留 24h 首请求者记录：对方绘制完成后，
+        # 任何查询命中的缓存图都会补发给该用户（claim_at=inf 标记被动等待）
+        task["claim_at"] = float("inf")
+        _frozen_tasks.append(task)
+        _frozen_tasks.sort(key=lambda t: t.get("frozen_at") or 0.0)
         try:
             bot = get_bot()
             await _send_to_requester(
                 bot, task,
-                MessageSegment.text("绘制图片领取超时，请稍后重新发起查询～"),
+                MessageSegment.text("绘制图片领取超时；若对方稍后绘制完成，"
+                                    "24 小时内有查询命中缓存图时我会自动补发给你，也可稍后重新查询～"),
             )
         except Exception:
             pass
-    logger.warning(f"owstats 冻结任务 #{task.get('seq')} 领取失败")
+    logger.warning(f"owstats 冻结任务 #{task.get('seq')} 领取失败，转被动等待缓存补发")
     _close_discard_window()
     await _dispatch_next()
 
@@ -527,18 +657,19 @@ async def _complete_task_success(bot: Bot, task: dict, first_segs: list, second_
     if _task_current is not task:
         return
     _task_current = None
+    combined = list(first_segs) + list(second_segs)
+    _drop_frozen_superseded(task, combined, _msg_has_image(combined))
     elapsed = time.monotonic() - task["t0"] if task.get("t0") else 0.0
     fut = task.get("future")
     if fut is not None:
         if not fut.done():
-            fut.set_result((list(first_segs) + list(second_segs), True))
+            fut.set_result((combined, True))
         await _dispatch_next()
         return
     if str(task.get("group_id")) == str(RELAY_GROUP_ID):
         logger.info("owstats 结果已在中继群内可见，跳过转回")
         await _dispatch_next()
         return
-    combined = list(first_segs) + list(second_segs)
     if not combined:
         body = MessageSegment.text("对方机器人返回了空结果，请重试～")
     else:
@@ -553,6 +684,7 @@ async def _complete_task_single(bot: Bot, task: dict, single_segs: list) -> None
     if _task_current is not task:
         return
     _task_current = None
+    _drop_frozen_superseded(task, list(single_segs), _msg_has_image(single_segs))
     elapsed = time.monotonic() - task["t0"] if task.get("t0") else 0.0
     fut = task.get("future")
     if fut is not None:
@@ -622,8 +754,9 @@ async def _relay_result(bot: Bot, event: MessageEvent, matcher: Matcher):
 
     额外分支：
     - 「仍在绘制中，超过 QQ 5 分钟」→ 冻结任务，先去处理其他用户；
-    - 首条即图片且存在冻结/领取中任务 → 默认交给冻结用户，在途查询重新入队；
-      但图片若带 reply 引用，按引用精确归属，不再猜测。
+    - 首条即图片且存在冻结/领取中任务、且未见过进度提示 → 对方的 24h 缓存图，
+      判给最早冻结的首请求者，被顶掉的在途查询重新入队；
+    - 已见「正在生成」进度或第一条正文后的图片 → 属当前任务，正常归集。
     命中中继机器人消息时 matcher.block=True，避免落到 auto_chat 等后续 matcher。
     """
     global _task_current
@@ -667,25 +800,24 @@ async def _relay_result(bot: Bot, event: MessageEvent, matcher: Matcher):
             if segs and await _deliver_frozen_image(bot, segs):
                 return
     elif has_image and _frozen_tasks and (
-        _task_current is None or not _task_current.get("first_segs")
+        _task_current is None
+        or not (_task_current.get("first_segs") or _task_current.get("saw_progress"))
     ):
-        # 归属关联（替代“冻结优先”猜测，防把 B 的图发给 A）：
-        # - 引用在途任务下发消息 → 属于在途任务，不判给冻结用户；
-        # - 引用冻结任务下发消息 → 明确判给冻结用户；
-        # - 无引用信息 → 沿用原启发式（对方可能把缓存图贴在新查询后）。
-        cur = _task_current
-        quoted_current = bool(reply_id and cur and str(reply_id) == str(cur.get("task_msg_id") or ""))
-        quoted_frozen = bool(reply_id) and any(
-            str(reply_id) == str(ft.get("task_msg_id") or "") for ft in _frozen_tasks
-        )
-        if not quoted_current and (
-            quoted_frozen or (not reply_id and len(_frozen_tasks) == 1)
-        ):
-            # 无引用时仅在唯一冻结任务的场景猜归属：多个冻结任务时无法区分
-            # 图片属于谁，宁可不交付（用户超时后可重查）也不把 B 的结果发给 A（审查 D1）
-            segs = _strip_self_at(event.message, self_id)
-            if segs and await _deliver_frozen_image(bot, segs):
+        # 对方逻辑：缓存图绘制完成后，下一次查询（任意 ID）直接贴缓存图，
+        # 该图属于最早冻结的首请求者（24h 窗口），与 reply 引用无关；
+        # 当前查询被顶掉，交付后重新入队派发。
+        # 已见「正在生成」进度或第一条正文的除外——那是当前任务的新绘制结果。
+        # 无在途查询时只消费明确引用队头（最早冻结者）的图：交付固定取队头，
+        # 若放行引用其他冻结任务的图会把它误发给队头。引用非队头或不引用一律忽略，
+        # 既防上游非查询贴图误补发，也防归属错配。
+        if _task_current is None:
+            head = _frozen_tasks[0]
+            if not (reply_id and str(reply_id) == str(head.get("task_msg_id") or "")):
+                logger.info("owstats 无在途查询且图片未引用最早冻结任务，按非任务结果忽略")
                 return
+        segs = _strip_self_at(event.message, self_id)
+        if segs and await _deliver_frozen_image(bot, segs):
+            return
 
     if _task_current is None:
         logger.info("owstats 中继群收到非任务结果，已忽略")
@@ -698,16 +830,21 @@ async def _relay_result(bot: Bot, event: MessageEvent, matcher: Matcher):
         return
 
     if not has_image and _PROGRESS_RE.search(plain):
+        # 标记本任务已进入新绘制：其后的首条图片是本任务结果，不是首请求者的缓存图
+        _task_current["saw_progress"] = True
         logger.info("owstats 中继群收到进度提示，已忽略")
         return
 
     task = _task_current
     if not task.get("first_segs"):
-        # 首条即图片：一律视为本任务的单图结果（summary/verify 常见），
-        # 不再按上一任务缺图标记丢弃——派发时已清孤儿，超时迟到由隔离窗拦。
+        # 首条即图片：先看是否为上游缓存的上一查询者图片。
+        # 上游逻辑：上次查询的图缓存 24h，本次查询若直接发图（未发"正在生成"进度）即上一人的图；
+        # 已见进度（saw_progress）则是本次查询的新绘制，归当前查询者。
         if has_image:
-            logger.info(f"owstats 任务 #{task.get('seq')} 首条即图片，按单图结果处理")
             segs = _strip_self_at(event.message, self_id)
+            if not task.get("saw_progress") and await _deliver_prev_cache_image(bot, task, segs):
+                return
+            logger.info(f"owstats 任务 #{task.get('seq')} 首条即图片，按单图结果处理")
             await _complete_task_success(bot, task, [], segs)
             return
         segs = _strip_self_at(event.message, self_id)
@@ -755,6 +892,14 @@ if scheduler is not None:
     async def _task_sweep():
         """每分钟：领取到期冻结任务、清理在途超时，并派发下一个。"""
         global _task_current
+        now = time.monotonic()
+        # 首请求者记录超过 24h（对方缓存期）：放弃补发并结算，静默清理不打扰用户
+        for ft in list(_frozen_tasks):
+            if now - (ft.get("frozen_at") or now) <= FIRST_REQUEST_TTL:
+                continue
+            _frozen_tasks.remove(ft)
+            _settle_future(ft)
+            logger.warning(f"owstats 冻结任务 #{ft.get('seq')} 超过 24h 未领到图片，已放弃")
         # 领取 @ 已发出但迟迟没有图片
         if _claiming_task is not None and time.monotonic() - (_claim_sent_at or 0.0) > DRAWING_CLAIM_TIMEOUT:
             logger.warning(f"owstats 冻结任务 #{_claiming_task.get('seq')} 领取超时")
@@ -951,10 +1096,12 @@ async def ow_status(event: MessageEvent):
         claim = f"#{_claiming_task.get('seq')}（已发出领取 @ {time.monotonic() - (_claim_sent_at or 0):.0f}s）"
     frozen = "无"
     if _frozen_tasks:
-        frozen = "、".join(
-            f"#{t.get('seq')}({int(max(0, (t.get('claim_at') or 0) - time.monotonic()))}s后可领)"
-            for t in _frozen_tasks[:5]
-        )
+        def _fmt_frozen(t):
+            ca = t.get("claim_at") or 0
+            if ca == float("inf"):
+                return f"#{t.get('seq')}(被动等缓存补发)"
+            return f"#{t.get('seq')}({int(max(0, ca - time.monotonic()))}s后可领)"
+        frozen = "、".join(_fmt_frozen(t) for t in _frozen_tasks[:5])
     await owstatus_cmd.finish(
         at_prefix(event)
         + f"{cur}\n排队 {len(_task_queue)} 个，冻结待领取 {frozen}，领取中 {claim}")
