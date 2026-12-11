@@ -201,6 +201,7 @@ def _install_stubs():
     nb.logger = logging.getLogger("nonebot")
     nb.on_message = lambda *a, **k: _Matcher()
     nb.on_command = lambda *a, **k: _Matcher()
+    nb.on_regex = lambda *a, **k: _Matcher()
     nb.on_notice = lambda *a, **k: _Matcher()
     nb.on_request = lambda *a, **k: _Matcher()
     nb.run_post_processor = lambda fn: fn
@@ -285,6 +286,10 @@ def _install_stubs():
             self.listeners.append((callback, mask))
 
         def get_job(self, job_id):
+            return None
+
+        def add_job(self, *args, **kwargs):
+            """兼容 push.py 的循环注册（scheduler.add_job(func, "cron", ...)）。"""
             return None
 
     aps.scheduler = _Scheduler()

@@ -1454,11 +1454,13 @@ def test_push_jobs_apscheduler_compat():
                     "month", "year", "start_date", "end_date", "timezone", "jitter"}
     src = _Path(btd6.push.__file__).read_text(encoding="utf-8")
     src_nc = _re.sub(r"#.*", "", src)  # 去掉注释，避免误拦说明文字
-    assert "replace_existing" not in src_nc, (
-        "scheduled_job 装饰器不接受 replace_existing（3.11 内部恒为 True），"
-        "需要幂等注册请改用 scheduler.add_job(..., replace_existing=True)")
     calls = _re.findall(r"@scheduler\.scheduled_job\((.*?)\)\n(?:async )?def",
                         src_nc, flags=_re.DOTALL)
+    # 幂等注册用 scheduler.add_job(..., replace_existing=True) 是官方推荐写法，允许存在；
+    # 仅 @scheduler.scheduled_job 装饰器参数不得含 replace_existing（3.11 内部恒为 True，
+    # 显式传入会 add_job() got multiple values 导致插件导入失败）。
+    assert not any("replace_existing" in c for c in calls), (
+        "scheduled_job 装饰器不接受 replace_existing，需幂等注册请用 scheduler.add_job(...)")
     assert len(calls) >= 20, "未能从 push.py 解析出全部定时任务装饰器"
     for call in calls:
         kwargs = set(_re.findall(r"(\w+)\s*=", call)) - {"cron"}
