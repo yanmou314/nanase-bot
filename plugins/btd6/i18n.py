@@ -131,7 +131,7 @@ MAP_CN = {
     "KartsNDarts": "飞镖卡丁车", "MoonLanding": "登月", "Haunted": "鬼屋",
     "Downstream": "顺流而下", "FiringRange": "靶场", "Cracked": "龟裂之地",
     "Streambed": "河床", "Chutes": "滑槽", "Rake": "耙",
-    "SpiceIslands": "香料群岛",
+    "SpiceIslands": "香料群岛", "ScrapyardDerby": "废料场德比",
     # Advanced
     "Ascent": "攀升", "MushroomGrotto": "蘑菇洞窟", "PartyParade": "派对游行",
     "SunsetGulch": "日落峡谷", "EnchantedGlade": "魔法林地", "LastResort": "破釜沉舟",
@@ -164,7 +164,7 @@ TOWER_CN = {
     "Alchemist": "炼金术士", "Druid": "德鲁伊", "BananaFarm": "香蕉农场",
     "EngineerMonkey": "工程师猴", "SpikeFactory": "尖刺工厂", "MonkeyVillage": "猴村",
     "BeastHandler": "驯兽师", "Mermonkey": "人鱼猴", "Desperado": "亡命徒猴",
-    "Skywarden": "天穹守望者",
+    "Skywarden": "天穹守望者", "Bloonscrapper": "气球拆解者",
 }
 HERO_CN = {
     "Quincy": "昆西", "Gwendolin": "格温多林", "StrikerJones": "琼斯",
