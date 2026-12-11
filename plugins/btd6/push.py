@@ -569,6 +569,18 @@ async def _render_kind_payload(kind: str, ev: dict, label: str,
             text = f"🎮 BTD6 {_kind_display_name(kind, label)}已刷新：{label}" if label \
                 else f"🎮 BTD6 {_kind_display_name(kind, '')} 已刷新"
             details: list[tuple[str, str | None]] = []
+            if kind == "race":
+                # 竞速详情：与 .竞速 同链（collect_rules + rules_html）；prefix btd6rule
+                # 命中持久池缓存——用户当天查过 .竞速 则零渲染直接复用同一张图
+                col = await collect._safe(collect.collect_rules("race", ""), "race_push")
+                if col and not col.get("empty"):
+                    try:
+                        p2 = await cards._render_card(
+                            "btd6rule", lambda c=col: cards.rules_html(c))
+                        vt = f"竞速规则：{label}" if label else "竞速规则"
+                        details.append((vt, p2))
+                    except Exception:
+                        _logger.warning("BTD6 竞速规则卡渲染失败", exc_info=True)
             if kind == "boss":
                 col = await collect._safe(collect.collect_boss_dual())
                 if col and not col.get("empty"):
@@ -958,10 +970,12 @@ async def _btd6_push_single(kind: str, ev: dict, ev_id: str, label: str, groups:
                  kind, ev_id, len(groups), ok, mark_global and ok)
 
 
-# 精准采样：每日凌晨 00:00 档统一采样（0/5/10 分各一次，3 次容错；TTL 15 分钟内
-# 后两次采样命中缓存，不新增请求）。各活动游戏内开始时间（北京时间）为 NK API
-# 历史实测值，与 btd6apiexplorer.github.io 展示同源一致：
+# 精准采样：已知刷新点三档（0/5/10 分各一次，3 次容错；TTL 15 分钟内后两次
+# 命中缓存，不新增请求）+ 每小时 x:30 单次兜底。各活动游戏内开始时间（北京时间）
+# 为 NK API 历史实测值，与 btd6apiexplorer.github.io 展示同源一致：
 #   竞速 周五10:00（97h，偶有休刊周）· Boss 周六10:00（121h，偶有 11:30 特殊场）
+# 排程：race/boss/odyssey → 10:00 三档；ct/rush → 06:00 三档；全部类型 → 每小时
+# x:30:30 兜底（11:30 特殊场等非常规刷新点由它覆盖）；00:0x 保留作跨日兜底。
 #   领土 周三06:00 双周（168h，偶有 08:00 特殊场）· 远征 周四10:00（144h）
 #   Boss Rush 隔周四06:00（120h，与领土一替一周）
 # 采样时刻晚于开始 6~18 小时，落在 12 分钟窗口外，由「未推过该 id 且进行中」
@@ -973,6 +987,15 @@ async def btd6_push_race_0(): await _btd6_push_kind("race")
 async def btd6_push_race_5(): await _btd6_push_kind("race")
 @scheduler.scheduled_job("cron", hour=0, minute=10, second=0, id="btd6_push_race_10", timezone="Asia/Shanghai")
 async def btd6_push_race_10(): await _btd6_push_kind("race")
+
+# ---- 白天真实刷新点补采（2026-12 补）：活动实际在 10:00（北京时间）刷新，
+# 仅靠 00:0x 单档要等次日凌晨才补推（延迟 14h+）。真实刷新点三档采样。
+@scheduler.scheduled_job("cron", hour=10, minute=0, second=0, id="btd6_push_race_d0", timezone="Asia/Shanghai")
+async def btd6_push_race_d0(): await _btd6_push_kind("race")
+@scheduler.scheduled_job("cron", hour=10, minute=5, second=0, id="btd6_push_race_d5", timezone="Asia/Shanghai")
+async def btd6_push_race_d5(): await _btd6_push_kind("race")
+@scheduler.scheduled_job("cron", hour=10, minute=10, second=0, id="btd6_push_race_d10", timezone="Asia/Shanghai")
+async def btd6_push_race_d10(): await _btd6_push_kind("race")
 # Boss
 @scheduler.scheduled_job("cron", hour=0, minute=0, second=20, id="btd6_push_boss_0", timezone="Asia/Shanghai")
 async def btd6_push_boss_0(): await _btd6_push_kind("boss")
@@ -980,6 +1003,15 @@ async def btd6_push_boss_0(): await _btd6_push_kind("boss")
 async def btd6_push_boss_5(): await _btd6_push_kind("boss")
 @scheduler.scheduled_job("cron", hour=0, minute=10, second=20, id="btd6_push_boss_10", timezone="Asia/Shanghai")
 async def btd6_push_boss_10(): await _btd6_push_kind("boss")
+
+# ---- 白天真实刷新点补采（2026-12 补）：活动实际在 10:00（北京时间）刷新，
+# 仅靠 00:0x 单档要等次日凌晨才补推（延迟 14h+）。真实刷新点三档采样。
+@scheduler.scheduled_job("cron", hour=10, minute=0, second=20, id="btd6_push_boss_d0", timezone="Asia/Shanghai")
+async def btd6_push_boss_d0(): await _btd6_push_kind("boss")
+@scheduler.scheduled_job("cron", hour=10, minute=5, second=20, id="btd6_push_boss_d5", timezone="Asia/Shanghai")
+async def btd6_push_boss_d5(): await _btd6_push_kind("boss")
+@scheduler.scheduled_job("cron", hour=10, minute=10, second=20, id="btd6_push_boss_d10", timezone="Asia/Shanghai")
+async def btd6_push_boss_d10(): await _btd6_push_kind("boss")
 # 争夺领土
 @scheduler.scheduled_job("cron", hour=0, minute=0, second=10, id="btd6_push_ct_0", timezone="Asia/Shanghai")
 async def btd6_push_ct_0(): await _btd6_push_kind("ct")
@@ -987,6 +1019,15 @@ async def btd6_push_ct_0(): await _btd6_push_kind("ct")
 async def btd6_push_ct_5(): await _btd6_push_kind("ct")
 @scheduler.scheduled_job("cron", hour=0, minute=10, second=10, id="btd6_push_ct_10", timezone="Asia/Shanghai")
 async def btd6_push_ct_10(): await _btd6_push_kind("ct")
+
+# ---- 白天真实刷新点补采（2026-12 补）：活动实际在 06:00（北京时间）刷新，
+# 仅靠 00:0x 单档要等次日凌晨才补推（延迟 14h+）。真实刷新点三档采样。
+@scheduler.scheduled_job("cron", hour=6, minute=0, second=10, id="btd6_push_ct_d0", timezone="Asia/Shanghai")
+async def btd6_push_ct_d0(): await _btd6_push_kind("ct")
+@scheduler.scheduled_job("cron", hour=6, minute=5, second=10, id="btd6_push_ct_d5", timezone="Asia/Shanghai")
+async def btd6_push_ct_d5(): await _btd6_push_kind("ct")
+@scheduler.scheduled_job("cron", hour=6, minute=10, second=10, id="btd6_push_ct_d10", timezone="Asia/Shanghai")
+async def btd6_push_ct_d10(): await _btd6_push_kind("ct")
 # 远征
 @scheduler.scheduled_job("cron", hour=0, minute=0, second=30, id="btd6_push_ody_0", timezone="Asia/Shanghai")
 async def btd6_push_ody_0(): await _btd6_push_kind("odyssey")
@@ -994,6 +1035,15 @@ async def btd6_push_ody_0(): await _btd6_push_kind("odyssey")
 async def btd6_push_ody_5(): await _btd6_push_kind("odyssey")
 @scheduler.scheduled_job("cron", hour=0, minute=10, second=30, id="btd6_push_ody_10", timezone="Asia/Shanghai")
 async def btd6_push_ody_10(): await _btd6_push_kind("odyssey")
+
+# ---- 白天真实刷新点补采（2026-12 补）：活动实际在 10:00（北京时间）刷新，
+# 仅靠 00:0x 单档要等次日凌晨才补推（延迟 14h+）。真实刷新点三档采样。
+@scheduler.scheduled_job("cron", hour=10, minute=0, second=30, id="btd6_push_ody_d0", timezone="Asia/Shanghai")
+async def btd6_push_ody_d0(): await _btd6_push_kind("odyssey")
+@scheduler.scheduled_job("cron", hour=10, minute=5, second=30, id="btd6_push_ody_d5", timezone="Asia/Shanghai")
+async def btd6_push_ody_d5(): await _btd6_push_kind("odyssey")
+@scheduler.scheduled_job("cron", hour=10, minute=10, second=30, id="btd6_push_ody_d10", timezone="Asia/Shanghai")
+async def btd6_push_ody_d10(): await _btd6_push_kind("odyssey")
 # Boss Rush
 @scheduler.scheduled_job("cron", hour=0, minute=0, second=40, id="btd6_push_rush_0", timezone="Asia/Shanghai")
 async def btd6_push_rush_0(): await _btd6_push_kind("rush")
@@ -1001,6 +1051,15 @@ async def btd6_push_rush_0(): await _btd6_push_kind("rush")
 async def btd6_push_rush_5(): await _btd6_push_kind("rush")
 @scheduler.scheduled_job("cron", hour=0, minute=10, second=40, id="btd6_push_rush_10", timezone="Asia/Shanghai")
 async def btd6_push_rush_10(): await _btd6_push_kind("rush")
+
+# ---- 白天真实刷新点补采（2026-12 补）：活动实际在 06:00（北京时间）刷新，
+# 仅靠 00:0x 单档要等次日凌晨才补推（延迟 14h+）。真实刷新点三档采样。
+@scheduler.scheduled_job("cron", hour=6, minute=0, second=40, id="btd6_push_rush_d0", timezone="Asia/Shanghai")
+async def btd6_push_rush_d0(): await _btd6_push_kind("rush")
+@scheduler.scheduled_job("cron", hour=6, minute=5, second=40, id="btd6_push_rush_d5", timezone="Asia/Shanghai")
+async def btd6_push_rush_d5(): await _btd6_push_kind("rush")
+@scheduler.scheduled_job("cron", hour=6, minute=10, second=40, id="btd6_push_rush_d10", timezone="Asia/Shanghai")
+async def btd6_push_rush_d10(): await _btd6_push_kind("rush")
 
 # 每日 16:00（北京时间，与游戏内正式刷新点一致；普通+高级双版本）。勿改：见 collect.py 每日选期模块注释
 # 备注：Co-op 业务约定刷新/推送固定为北京时间下午 16:00，与部分 API 展示口径不一致，以本排程为准。
@@ -1020,6 +1079,24 @@ async def btd6_push_daily_10(): await _btd6_push_kind("daily")
 # 社季持续约两周不怕漏检；只取进行中，id 与 last_pushed 不同即推送（无 12 分钟窗口）
 @scheduler.scheduled_job("cron", hour=0, minute=0, second=50, id="btd6_push_social", timezone="Asia/Shanghai")
 async def btd6_push_social_job(): await _btd6_push_kind("social")
+
+# 每小时兜底采样（x:30:30，错峰避开整点三档）：覆盖 11:30 特殊场、server-side 时间
+# 浮动等非常规刷新点，最长延迟 1 小时。单 job 顺序采样五类，入队后由 70s 防抖
+# 合并总览——多类同时刷新也只发一张目录图。
+async def _btd6_push_hourly() -> None:
+    for kind in ("race", "boss", "ct", "odyssey", "rush"):
+        try:
+            await _btd6_push_kind(kind)
+        except Exception:
+            _logger.warning("BTD6 每小时兜底采样 %s 失败", kind, exc_info=True)
+
+
+for _h in range(24):
+    scheduler.add_job(
+        _btd6_push_hourly, "cron", hour=_h, minute=30, second=30,
+        id=f"btd6_push_hourly_{_h}", timezone="Asia/Shanghai", replace_existing=True,
+    )
+
 
 
 # ---------------- 手动推送检查（owner 调试/补推） ----------------
