@@ -5,6 +5,7 @@
 
 # 运行时状态与配置（含 QQ 号/群号/密钥）
 plugins/**/state.json
+plugins/**/prev_requester.json
 plugins/**/history.json
 plugins/**/coop_meta.json
 plugins/**/db.json
@@ -49,6 +50,7 @@ plugins/**/maintenance.json
 # 手工改动前的快照备份（*.before-YYYYMMDD）与素材备份目录
 *.before-*
 plugins/btd6/assets/ui_backup_*/
+.persona-backup-*/
 plugins/**/usage.json
 
 # 待审申请状态（含 QQ 号）与不可读备份
